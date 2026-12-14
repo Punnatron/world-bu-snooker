@@ -55,10 +55,6 @@ export default async function handler(req, res) {
     res.setHeader('Allow', 'GET, PUT');
     return send(res, 405, { error: 'Method not allowed.' });
   }
-  if (!process.env.BLOB_READ_WRITE_TOKEN) {
-    return send(res, 503, { error: 'Vercel Blob is not connected. Create a Blob store in Project → Storage.' });
-  }
-
   try {
     const current = await readCurrent();
     if (req.method === 'GET') {
@@ -83,7 +79,8 @@ export default async function handler(req, res) {
       access: 'public',
       addRandomSuffix: false,
       allowOverwrite: Boolean(current),
-      cacheControlMaxAge: 1,
+      // Vercel Blob requires at least 60 seconds for cacheControlMaxAge.
+      cacheControlMaxAge: 60,
       contentType: 'application/json; charset=utf-8'
     };
     if (current) options.ifMatch = current.etag;
