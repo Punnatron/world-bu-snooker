@@ -1,0 +1,8 @@
+{
+  "name": "world-bu-snooker",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@vercel/blob": "latest"
+  }
+}
