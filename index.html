@@ -954,15 +954,40 @@
     if(!name){showToast('กรุณาใส่ชื่อผู้เล่น');return;}
     const score=Number(raw);
     if(raw==='' || !Number.isInteger(score) || score<0 || (mode==='add' && score<1)){showToast('กรุณาใส่คะแนนเป็นจำนวนเต็มที่ถูกต้อง');return;}
+
+    // Store newly selected/legacy embedded images as separate permanent Blob URLs.
+    // This keeps the shared league JSON small and makes photos available across devices.
+    if (cloudMode && selectedAvatar && selectedAvatar.startsWith('data:image/')) {
+      try {
+        showToast('กำลังอัปโหลดรูปไปยังคลังออนไลน์…');
+        const avatarResponse = await fetch('/api/avatar', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ image: selectedAvatar })
+        });
+        const avatarResult = await avatarResponse.json();
+        if (!avatarResponse.ok || !avatarResult.url) {
+          throw new Error(avatarResult.error || 'อัปโหลดรูปไม่สำเร็จ');
+        }
+        selectedAvatar = avatarResult.url;
+        document.getElementById('upload-preview').innerHTML = `<img src="${selectedAvatar}" alt="รูปโปรไฟล์">`;
+      } catch (error) {
+        console.error('Avatar upload failed:', error);
+        showToast('อัปโหลดรูปไม่สำเร็จ: ' + String(error.message || '').slice(0,90));
+        return; // Keep the modal and selected local image so the user can retry.
+      }
+    }
+
     if(mode==='add') {
       const p=players.find(x=>x.id===editingId);if(!p)return;
       p.points += score;
+      if (selectedAvatar) p.avatar = selectedAvatar;
       addActivity(`เพิ่ม ${score} คะแนนให้ ${p.name} · รวม ${p.points} pts`);
       // confirmation is shown after the shared save completes
     } else if(editingId) {
       const p=players.find(x=>x.id===editingId);if(!p)return;
       const oldName=p.name,oldPoints=p.points;
-      p.name=name;p.points=score;p.avatar=selectedAvatar||'';
+      p.name=name;p.points=score;p.avatar=selectedAvatar||p.avatar||'';
       if(oldName!==name || oldPoints!==score) addActivity(`แก้ไขข้อมูล ${name} · ${oldPoints} → ${score} pts`);
       else addActivity(`อัปเดตรูปโปรไฟล์ของ ${name}`);
       // confirmation is shown after the shared save completes
