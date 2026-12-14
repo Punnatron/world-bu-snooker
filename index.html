@@ -963,13 +963,24 @@
         const avatarResponse = await fetch('/api/avatar', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ image: selectedAvatar })
+          // Existing players are linked in the shared league immediately by the API.
+          body: JSON.stringify({ image: selectedAvatar, playerId: editingId || null })
         });
         const avatarResult = await avatarResponse.json();
         if (!avatarResponse.ok || !avatarResult.url) {
           throw new Error(avatarResult.error || 'อัปโหลดรูปไม่สำเร็จ');
         }
         selectedAvatar = avatarResult.url;
+
+        // The avatar endpoint may already have committed this URL to league-state.json.
+        // Refresh the local base snapshot/version before the normal name/score save.
+        if (avatarResult.state && avatarResult.version) {
+          cloudVersion = avatarResult.version;
+          players = normalizePlayers(Array.isArray(avatarResult.state.players) ? avatarResult.state.players : []);
+          window.activity = Array.isArray(avatarResult.state.activity) ? avatarResult.state.activity.slice(0, 30) : [];
+          lastSyncedState = cloneLeagueState({ players, activity: window.activity });
+        }
+
         document.getElementById('upload-preview').innerHTML = `<img src="${selectedAvatar}" alt="รูปโปรไฟล์">`;
       } catch (error) {
         console.error('Avatar upload failed:', error);
