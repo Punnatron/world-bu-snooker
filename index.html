@@ -578,6 +578,9 @@
   let cloudMode = false;
   let cloudVersion = null;
   let syncing = false;
+  let refreshInFlight = false;
+  // Last state confirmed by the shared API. Used to merge concurrent edits safely.
+  let lastSyncedState = { players: [], activity: [] };
   // Upgrade legacy default names without touching scores, photos, or custom player names.
   const LEGACY_NAME_FIXES = { 'ภู':'ภูพิง', 'นน':'นนท์' };
   let players = [];
@@ -601,23 +604,71 @@
       };
     });
   }
+  function cloneLeagueState(state) {
+    return {
+      players: (state.players || []).map(p => ({
+        id:String(p.id), name:String(p.name), points:Number(p.points) || 0,
+        avatar:typeof p.avatar === 'string' ? p.avatar : ''
+      })),
+      activity: (state.activity || []).map(item => ({ text:String(item.text || ''), time:String(item.time || '') }))
+    };
+  }
+  function mergeLeagueChanges(baseState, localState, remoteState) {
+    const base = cloneLeagueState(baseState);
+    const local = cloneLeagueState(localState);
+    const remote = cloneLeagueState(remoteState);
+    const baseById = new Map(base.players.map(p => [p.id,p]));
+    const localById = new Map(local.players.map(p => [p.id,p]));
+    const remoteById = new Map(remote.players.map(p => [p.id,{...p}]));
+
+    // Apply only fields changed locally since the last confirmed version.
+    // This preserves other people's simultaneous edits to different fields/players.
+    for (const basePlayer of base.players) {
+      const localPlayer = localById.get(basePlayer.id);
+      if (!localPlayer) {
+        remoteById.delete(basePlayer.id); // intentional local deletion
+        continue;
+      }
+      const remotePlayer = remoteById.get(basePlayer.id);
+      if (!remotePlayer) continue;
+      for (const field of ['name','points','avatar']) {
+        if (localPlayer[field] !== basePlayer[field]) remotePlayer[field] = localPlayer[field];
+      }
+    }
+    // Include players newly added in this browser, without duplicating remote additions.
+    for (const localPlayer of local.players) {
+      if (!baseById.has(localPlayer.id) && !remoteById.has(localPlayer.id)) {
+        remoteById.set(localPlayer.id, {...localPlayer});
+      }
+    }
+
+    const localNewActivity = local.activity.filter(item =>
+      !base.activity.some(old => old.text === item.text && old.time === item.time)
+    );
+    const combinedActivity = [...localNewActivity, ...remote.activity];
+    const seen = new Set();
+    const activity = combinedActivity.filter(item => {
+      const key = item.text + '\u0000' + item.time;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    }).slice(0,30);
+
+    return { players:[...remoteById.values()], activity };
+  }
   async function readCloud() {
     const response = await fetch('/api/league', { cache:'no-store' });
     if (!response.ok) throw new Error('Cloud read failed');
     return await response.json();
   }
   function applyCloudState(state) {
-  players = normalizePlayers(
-    Array.isArray(state.players) ? state.players : []
-  );
-  window.activity = Array.isArray(state.activity)
-    ? state.activity.slice(0,30)
-    : [];
-  cloudVersion = state.version || null;
-
-  renderSeason1();
-  renderSeason2();
-}
+    players = normalizePlayers(Array.isArray(state.players) ? state.players : []);
+    window.activity = Array.isArray(state.activity) ? state.activity.slice(0,30) : [];
+    cloudVersion = state.version || null;
+    lastSyncedState = cloneLeagueState({ players, activity:window.activity });
+    renderSeason1();
+    renderSeason2();
+  }
   async function loadData() {
     try {
       const cloud = await readCloud();
@@ -658,47 +709,77 @@
         players = SEASON1.map(p => ({ id:uid(), name:p.name, points:0, avatar:'' }));
         window.activity = [];
       }
+      lastSyncedState = cloneLeagueState({ players, activity:window.activity || [] });
       renderSeason1();
       renderSeason2();
       showToast('ยังเชื่อมต่อระบบกลางไม่ได้ · ข้อมูลอยู่ในเครื่องนี้');
     }
   }
   async function refreshCloud() {
-    if (!cloudMode || syncing || document.getElementById('modal-backdrop').classList.contains('show')) return;
+    if (!cloudMode || syncing || refreshInFlight || document.hidden ||
+        document.getElementById('modal-backdrop').classList.contains('show')) return;
+    refreshInFlight = true;
     try {
       const latest = await readCloud();
-      if (latest.version && latest.version !== cloudVersion) applyCloudState(latest);
+      // A poll may have started just before the edit modal opened. Never overwrite
+      // an in-progress form or a save that began while the request was in flight.
+      if (!syncing && !document.getElementById('modal-backdrop').classList.contains('show') &&
+          latest.version && latest.version !== cloudVersion) {
+        applyCloudState(latest);
+      }
     } catch (e) { console.warn('Could not refresh shared league', e); }
+    finally { refreshInFlight = false; }
   }
   async function persist(silent=false) {
-    const state = { players, activity:window.activity || [] };
+    let desiredState = cloneLeagueState({ players, activity:window.activity || [] });
     if (!cloudMode) {
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
-      catch (e) { showToast('พื้นที่บันทึกเต็ม ลองใช้รูปที่มีขนาดเล็กลง'); }
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(desiredState));
+        lastSyncedState = cloneLeagueState(desiredState);
+      } catch (e) { showToast('พื้นที่บันทึกเต็ม ลองใช้รูปที่มีขนาดเล็กลง'); return false; }
       return true;
     }
     if (syncing) return false;
     syncing = true;
     try {
-      const response = await fetch('/api/league', {
-        method:'PUT',
-        headers:{ 'Content-Type':'application/json' },
-        body:JSON.stringify({ ...state, version:cloudVersion })
-      });
-      const result = await response.json();
-      if (response.status === 409) {
-        if (result.latest) applyCloudState(result.latest);
-        else await refreshCloud();
-        showToast('มีคนแก้ข้อมูลพร้อมกัน ระบบโหลดข้อมูลล่าสุดแล้ว กรุณาทำรายการอีกครั้ง');
-        return false;
+      let expectedVersion = cloudVersion;
+      // Retry a few times on a genuine concurrent update. Merge field-level changes
+      // instead of discarding a newly selected profile photo on HTTP 409.
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const response = await fetch('/api/league', {
+          method:'PUT',
+          headers:{ 'Content-Type':'application/json' },
+          body:JSON.stringify({ ...desiredState, version:expectedVersion })
+        });
+        const result = await response.json();
+        if (response.status === 409) {
+          const latest = result.latest && result.latest.version !== undefined
+            ? result.latest
+            : await readCloud();
+          const merged = mergeLeagueChanges(lastSyncedState, desiredState, latest);
+          desiredState = cloneLeagueState(merged);
+          expectedVersion = latest.version || null;
+          cloudVersion = expectedVersion;
+          // Small backoff gives another in-flight save time to finish.
+          await new Promise(resolve => setTimeout(resolve, 120 * (attempt + 1)));
+          continue;
+        }
+        if (!response.ok) throw new Error(result.error || 'Cloud save failed');
+        cloudVersion = result.version || expectedVersion;
+        players = normalizePlayers(desiredState.players);
+        window.activity = desiredState.activity.slice(0,30);
+        lastSyncedState = cloneLeagueState(desiredState);
+        if (!silent) showToast('บันทึกข้อมูลกลางแล้ว · ทุกคนเห็นการเปลี่ยนแปลง');
+        return true;
       }
-      if (!response.ok) throw new Error(result.error || 'Cloud save failed');
-      cloudVersion = result.version || cloudVersion;
-      if (!silent) showToast('บันทึกข้อมูลกลางแล้ว · ทุกคนเห็นการเปลี่ยนแปลง');
-      return true;
+      // Keep the local edit and let the user retry rather than pretending it saved.
+      players = normalizePlayers(desiredState.players);
+      window.activity = desiredState.activity.slice(0,30);
+      showToast('มีการแก้ไขพร้อมกันหลายรายการ ระบบรวมข้อมูลให้แล้ว กรุณากดบันทึกอีกครั้ง');
+      return false;
     } catch (e) {
       console.error(e);
-      showToast('บันทึกออนไลน์ไม่สำเร็จ กรุณาลองอีกครั้ง');
+      showToast('บันทึกออนไลน์ไม่สำเร็จ: ' + String(e.message || '').slice(0,100));
       return false;
     } finally { syncing = false; }
   }
@@ -897,10 +978,15 @@
     document.getElementById('upload-preview').parentElement.classList.remove('hidden');
     document.getElementById('player-score-input').min='0';document.getElementById('player-score-input').placeholder='';
     const saved = await persist(true);
+    if (!saved) {
+      renderSeason1();
+      renderSeason2();
+      return; // Keep the edit modal open so the selected photo is not lost.
+    }
     renderSeason1();
     renderSeason2();
     closeModal();
-    if (saved) showToast(cloudMode ? 'บันทึกข้อมูลกลางแล้ว · ทุกคนเห็นการเปลี่ยนแปลง' : 'บันทึกในอุปกรณ์นี้แล้ว');
+    showToast(cloudMode ? 'บันทึกข้อมูลกลางแล้ว · ทุกคนเห็นการเปลี่ยนแปลง' : 'บันทึกในอุปกรณ์นี้แล้ว');
   }
   function addActivity(text) {
     const now=new Date();const time=now.toLocaleString('th-TH',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
@@ -909,7 +995,7 @@
   async function deleteCurrentPlayer() {
     const p=players.find(x=>x.id===editingId);if(!p)return;
     if(!confirm(`ต้องการลบ ${p.name} ออกจาก Season 2 ใช่ไหม? การลบนี้ไม่กระทบ Season 1`))return;
-    players=players.filter(x=>x.id!==editingId);addActivity(`ลบผู้เล่น ${p.name} ออกจาก Season 2`);const saved=await persist(true);renderSeason1();renderSeason2();closeModal();if(saved)showToast('ลบผู้เล่นแล้ว · อัปเดตให้ทุกคนแล้ว');
+    players=players.filter(x=>x.id!==editingId);addActivity(`ลบผู้เล่น ${p.name} ออกจาก Season 2`);const saved=await persist(true);renderSeason1();renderSeason2();if(saved){closeModal();showToast('ลบผู้เล่นแล้ว · อัปเดตให้ทุกคนแล้ว');}
   }
   function showToast(message) { const el=document.getElementById('toast');el.textContent=message;el.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove('show'),2600); }
   document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal();});
