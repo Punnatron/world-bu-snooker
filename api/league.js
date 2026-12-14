@@ -31,8 +31,17 @@ function cleanState(body) {
     if (!name || !Number.isSafeInteger(points) || points < 0 || points > 1000000) {
       throw new Error('Invalid player name or score.');
     }
-    if (avatar && (!/^data:image\/(jpeg|png|webp);base64,/i.test(avatar) || avatar.length > 450000)) {
-      throw new Error('Invalid profile image. Use a smaller JPG, PNG, or WEBP image.');
+    // Support old embedded avatars during migration and permanent public Blob URLs going forward.
+    if (avatar.startsWith('data:image/')) {
+      if (!/^data:image\/(jpeg|png|webp);base64,/i.test(avatar) || avatar.length > 450000) {
+        throw new Error('Invalid legacy profile image. Use a smaller JPG, PNG, or WEBP image.');
+      }
+    } else if (avatar) {
+      let parsed;
+      try { parsed = new URL(avatar); } catch (_) { throw new Error('Invalid profile image URL.'); }
+      if (parsed.protocol !== 'https:' || !parsed.hostname.endsWith('.public.blob.vercel-storage.com')) {
+        throw new Error('Profile images must use this Vercel Blob store.');
+      }
     }
     return { id: String(p.id || crypto.randomUUID()).slice(0, 80), name, points, avatar };
   });
