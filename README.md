@@ -1,4 +1,4 @@
-# World BU Snooker Champion — Vercel Open League
+# World BU Snooker Champions — Vercel Open League
 
 This version uses Vercel for both hosting and shared storage. Players do **not** need GitHub, Vercel, Supabase, or any other account.
 
