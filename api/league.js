@@ -1,4 +1,5 @@
-import { get, put } from '@vercel/blob';
+
+import { get, head, put } from '@vercel/blob';
 
 const DATA_PATH = 'world-bu-snooker/league-state.json';
 
@@ -14,7 +15,11 @@ const DEFAULT_PLAYERS = [
   { id: 's2-9', name: 'สายลม', points: 0, avatar: '' }
 ];
 
-const DEFAULT_STATE = { players: DEFAULT_PLAYERS, activity: [] };
+const DEFAULT_STATE = {
+  players: DEFAULT_PLAYERS,
+  activity: []
+};
+
 const MAX_LEGACY_AVATAR_CHARS = 450000;
 
 function isAllowedAvatar(value) {
@@ -25,27 +30,72 @@ function isAllowedAvatar(value) {
     return value.length <= MAX_LEGACY_AVATAR_CHARS;
   }
 
-  // New avatars are uploaded by /api/avatar into this project's Vercel Blob folder.
-  // Only accept HTTPS URLs from Vercel's public Blob host and our avatar path.
+  // New avatars must be HTTPS URLs from this project's Vercel Blob folder.
   try {
     const url = new URL(value);
-    const allowedHost = /^[a-z0-9-]+\.public\.blob\.vercel-storage\.com$/i.test(url.hostname);
-    const allowedPath = /^\/world-bu-snooker\/avatars\/[a-z0-9-]+\.jpg$/i.test(decodeURIComponent(url.pathname));
+
+    const allowedHost =
+      /^[a-z0-9-]+\.public\.blob\.vercel-storage\.com$/i.test(url.hostname);
+
+    const allowedPath =
+      /^\/world-bu-snooker\/avatars\/[a-z0-9-]+\.jpg$/i.test(
+        decodeURIComponent(url.pathname)
+      );
+
     return url.protocol === 'https:' && allowedHost && allowedPath;
   } catch (_) {
     return false;
   }
 }
 
+function normalizeETag(value) {
+  // Compare weak/strong ETags by their quoted tag value.
+  return String(value || '').replace(/^W\//, '');
+}
+
 async function readCurrent() {
-  const result = await get(DATA_PATH, { access: 'public' });
-  if (!result || result.statusCode !== 200 || !result.stream) return null;
-  const text = await new Response(result.stream).text();
-  return { state: JSON.parse(text), etag: result.blob.etag };
+  // Read the JSON body and obtain a strong ETag suitable for ifMatch.
+  // Retry if the blob changes between GET and HEAD.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const result = await get(DATA_PATH, {
+      access: 'public'
+    });
+
+    if (!result) return null;
+
+    if (result.statusCode !== 200 || !result.stream) {
+      throw new Error('Unable to read current league state.');
+    }
+
+    const text = await new Response(result.stream).text();
+
+    const metadata = await head(DATA_PATH);
+
+    // Make sure the JSON body and ETag describe the same version.
+    if (
+      normalizeETag(result.blob?.etag) !==
+      normalizeETag(metadata?.etag)
+    ) {
+      continue;
+    }
+
+    return {
+      state: JSON.parse(text),
+      etag: metadata.etag
+    };
+  }
+
+  throw new Error(
+    'League state changed while being read. Please retry.'
+  );
 }
 
 function cleanState(body) {
-  if (!body || !Array.isArray(body.players) || body.players.length > 250) {
+  if (
+    !body ||
+    !Array.isArray(body.players) ||
+    body.players.length > 250
+  ) {
     throw new Error('Invalid players list.');
   }
 
@@ -54,9 +104,15 @@ function cleanState(body) {
     const points = Number(p?.points);
     const avatar = typeof p?.avatar === 'string' ? p.avatar : '';
 
-    if (!name || !Number.isSafeInteger(points) || points < 0 || points > 1000000) {
+    if (
+      !name ||
+      !Number.isSafeInteger(points) ||
+      points < 0 ||
+      points > 1000000
+    ) {
       throw new Error('Invalid player name or score.');
     }
+
     if (!isAllowedAvatar(avatar)) {
       throw new Error('Invalid profile image URL. Upload the image again.');
     }
@@ -76,7 +132,10 @@ function cleanState(body) {
       }))
     : [];
 
-  return { players, activity };
+  return {
+    players,
+    activity
+  };
 }
 
 function send(res, status, data) {
@@ -88,12 +147,15 @@ function send(res, status, data) {
 export default async function handler(req, res) {
   if (req.method !== 'GET' && req.method !== 'PUT') {
     res.setHeader('Allow', 'GET, PUT');
-    return send(res, 405, { error: 'Method not allowed.' });
+    return send(res, 405, {
+      error: 'Method not allowed.'
+    });
   }
 
   try {
     const current = await readCurrent();
 
+    // GET: return the latest shared league state.
     if (req.method === 'GET') {
       return send(res, 200, {
         ...(current?.state || DEFAULT_STATE),
@@ -101,15 +163,25 @@ export default async function handler(req, res) {
       });
     }
 
-    const incoming = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
+    // PUT: save the updated league state.
+    const incoming =
+      typeof req.body === 'string'
+        ? JSON.parse(req.body)
+        : req.body;
+
     const nextState = cleanState(incoming);
+
     const expectedVersion = incoming?.version || null;
     const currentVersion = current?.etag || null;
 
+    // Detect an update made by another user or device.
     if (expectedVersion !== currentVersion) {
       return send(res, 409, {
         error: 'The league changed in another browser. Reload the latest version and retry.',
-        latest: { ...(current?.state || DEFAULT_STATE), version: currentVersion }
+        latest: {
+          ...(current?.state || DEFAULT_STATE),
+          version: currentVersion
+        }
       });
     }
 
@@ -117,23 +189,43 @@ export default async function handler(req, res) {
       access: 'public',
       addRandomSuffix: false,
       allowOverwrite: Boolean(current),
-      // Vercel Blob requires at least 60 seconds for cacheControlMaxAge.
       cacheControlMaxAge: 60,
       contentType: 'application/json; charset=utf-8'
     };
 
-    if (current) options.ifMatch = current.etag;
+    // Use the strong ETag from head() for conditional writing.
+    if (current) {
+      options.ifMatch = current.etag;
+    }
 
-    const saved = await put(DATA_PATH, JSON.stringify(nextState), options);
-    return send(res, 200, { ok: true, version: saved.etag || null });
+    const saved = await put(
+      DATA_PATH,
+      JSON.stringify(nextState),
+      options
+    );
+
+    return send(res, 200, {
+      ok: true,
+      version: saved.etag || null
+    });
+
   } catch (error) {
-    const message = String(error?.message || 'Unexpected storage error.');
+    const message = String(
+      error?.message || 'Unexpected storage error.'
+    );
 
-    if (/precondition|etag|already exists|conflict/i.test(message)) {
+    if (
+      /precondition|etag|already exists|conflict/i.test(message)
+    ) {
       let latest = null;
+
       try {
         const current = await readCurrent();
-        latest = { ...(current?.state || DEFAULT_STATE), version: current?.etag || null };
+
+        latest = {
+          ...(current?.state || DEFAULT_STATE),
+          version: current?.etag || null
+        };
       } catch (_) {}
 
       return send(res, 409, {
@@ -143,6 +235,9 @@ export default async function handler(req, res) {
     }
 
     console.error('World BU league API error:', error);
-    return send(res, 400, { error: message.slice(0, 220) });
+
+    return send(res, 400, {
+      error: message.slice(0, 220)
+    });
   }
 }
